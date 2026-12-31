@@ -29,6 +29,7 @@ public final class MainActivity extends Activity {
     private UsbManager usbManager;
     private final UsbLink usbLink=new UsbLink();
     private final BtLink btLink=new BtLink();
+    private final WifiLink wifiLink=new WifiLink();
     private volatile CameraLink link=usbLink;
     private volatile boolean connecting;
     private HandlerThread cameraThread,usbThread;
@@ -44,7 +45,7 @@ public final class MainActivity extends Activity {
     private int rotation;
     private TextView status,counter;
     private ImageView preview;
-    private Button connectButton,btButton,qualityButton,testButton,startButton,stopButton;
+    private Button connectButton,btButton,wifiButton,qualityButton,testButton,startButton,stopButton;
     private final BroadcastReceiver receiver=new BroadcastReceiver(){
         @Override public void onReceive(Context c,Intent i){
             UsbDevice d=i.getParcelableExtra(UsbManager.EXTRA_DEVICE);
@@ -78,10 +79,10 @@ public final class MainActivity extends Activity {
     private void buildUi(){
         LinearLayout root=new LinearLayout(this);root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(18),dp(16),dp(18),dp(12));root.setBackgroundColor(0xFFF0F4F5);
-        TextView title=text("STM32 USB / 蓝牙 V7",23,0xFF132E3A);title.setTypeface(null,Typeface.BOLD);
+        TextView title=text("STM32 Camera V8",23,0xFF132E3A);title.setTypeface(null,Typeface.BOLD);
         root.addView(title);
-        status=text("请选择 USB 或已配对蓝牙模块",14,0xFF335563);status.setPadding(0,dp(10),0,dp(6));root.addView(status);
-        counter=text("USB 120 × 160 / 蓝牙 30 × 40",13,0xFF335563);root.addView(counter);
+        status=text("请选择 USB、蓝牙或 Wi-Fi（先连接 STM32_CAMERA 热点）",14,0xFF335563);status.setPadding(0,dp(10),0,dp(6));root.addView(status);
+        counter=text("Wi-Fi 120×160 / 240×320",13,0xFF335563);root.addView(counter);
         preview=new ImageView(this);preview.setBackgroundColor(0xFF10242C);
         preview.setScaleType(ImageView.ScaleType.FIT_CENTER);
         preview.setImageBitmap(Bitmap.createBitmap(FrameCodec.W,FrameCodec.H,Bitmap.Config.ARGB_8888));
@@ -90,13 +91,18 @@ public final class MainActivity extends Activity {
         LinearLayout row=new LinearLayout(this);row.setOrientation(LinearLayout.HORIZONTAL);
         connectButton=button("连接 USB",this::findUsb);
         btButton=button("连接蓝牙",this::findBluetooth);
-        row.addView(connectButton,new LinearLayout.LayoutParams(0,-2,1));row.addView(btButton,new LinearLayout.LayoutParams(0,-2,1));root.addView(row);
+        wifiButton=button("连接 Wi-Fi",this::openWifi);
+        row.addView(connectButton,new LinearLayout.LayoutParams(0,-2,1));row.addView(btButton,new LinearLayout.LayoutParams(0,-2,1));
+        row.addView(wifiButton,new LinearLayout.LayoutParams(0,-2,1));root.addView(row);
         LinearLayout toolsRow=new LinearLayout(this);toolsRow.setOrientation(LinearLayout.HORIZONTAL);
         testButton=button("发送彩条",this::testPattern);
-        qualityButton=button("蓝牙 30×40",()->{
-            if(btLink.width==30){btLink.width=60;btLink.height=80;}
-            else{btLink.width=30;btLink.height=40;}
-            qualityButton.setText("蓝牙 "+btLink.width+"×"+btLink.height);
+        qualityButton=button("画质",()->{
+            if(link==wifiLink)wifiLink.hd=!wifiLink.hd;
+            else if(link==btLink){
+                if(btLink.width==30){btLink.width=60;btLink.height=80;}
+                else{btLink.width=30;btLink.height=40;}
+            }
+            updateButtons();
         });
         toolsRow.addView(testButton,new LinearLayout.LayoutParams(0,-2,1));toolsRow.addView(qualityButton,new LinearLayout.LayoutParams(0,-2,1));root.addView(toolsRow);
         LinearLayout row2=new LinearLayout(this);row2.setOrientation(LinearLayout.HORIZONTAL);
@@ -109,7 +115,9 @@ public final class MainActivity extends Activity {
     private void updateButtons(){
         connectButton.setEnabled(!streaming&&!connecting);
         btButton.setEnabled(!streaming&&!connecting);
-        qualityButton.setEnabled(!streaming&&!connecting);
+        wifiButton.setEnabled(!streaming&&!connecting);
+        qualityButton.setEnabled(connected&&link!=usbLink&&!streaming&&!connecting);
+        qualityButton.setText(link==wifiLink?("Wi-Fi "+wifiLink.width()+"×"+wifiLink.height()):link==btLink?("蓝牙 "+btLink.width+"×"+btLink.height):"USB 120×160");
         
         testButton.setEnabled(connected&&!streaming&&!connecting);
         startButton.setEnabled(connected&&!streaming&&!connecting);
@@ -167,6 +175,20 @@ public final class MainActivity extends Activity {
             finally{connecting=false;runOnUiThread(this::updateButtons);}
         });
     }
+    private void openWifi(){
+        final int token=++generation;
+        connecting=true;connected=false;say("正在连接 Wi-Fi 192.168.4.1 并检查 SPI…");
+        usbHandler.post(()->{
+            try{
+                link.stop();link.close();link=wifiLink;
+                if(!foreground||generation!=token)return;
+                wifiLink.open(this);
+                if(!foreground||generation!=token){wifiLink.close();return;}
+                connected=true;say("Wi-Fi / SPI 握手成功，可以发送彩条");
+            }catch(Exception e){connected=false;wifiLink.close();say("Wi-Fi 连接失败："+e.getMessage());}
+            finally{connecting=false;runOnUiThread(this::updateButtons);}
+        });
+    }
     private void openUsb(UsbDevice d){
         final int token=++generation;
         connecting=true;connected=false;say("正在连接 USB…");
@@ -186,14 +208,14 @@ public final class MainActivity extends Activity {
         usbHandler.post(()->{
             if(token!=generation||!foreground)return;
             try{
-                byte[] rgb=FrameCodec.testPattern();
+                byte[] rgb=link==wifiLink?FrameCodec.testPattern(wifiLink.width(),wifiLink.height()):FrameCodec.testPattern();
                 link.start();link.send(rgb);show(rgb);
                 say("彩条已成功显示。按停止传输可返回触摸画板");
             }catch(Exception e){if(token==generation)usbFailure(e);}
         });
     }
     private void requestCamera(){
-        if(!connected){say("先连接 USB 或蓝牙");return;}
+        if(!connected){say("先连接 USB、蓝牙或 Wi-Fi");return;}
         if(checkSelfPermission(Manifest.permission.CAMERA)!=PackageManager.PERMISSION_GRANTED){
             requestPermissions(new String[]{Manifest.permission.CAMERA},CAMERA_PERMISSION);
         }else beginCamera();
@@ -278,16 +300,18 @@ public final class MainActivity extends Activity {
             image=r.acquireLatestImage();
             if(image==null||token!=generation||!streaming||!foreground)return;
             long now=SystemClock.elapsedRealtime();
-            if(now-lastSend<200||!sending.compareAndSet(false,true))return;
+            if(now-lastSend<(link==wifiLink?67:200)||!sending.compareAndSet(false,true))return;
             acquired=true;lastSend=now;
             Image.Plane[] ps=image.getPlanes();Rect rect=image.getCropRect();
-            byte[] rgb=FrameCodec.convert(plane(ps[0]),plane(ps[1]),plane(ps[2]),rect.left,rect.top,rect.width(),rect.height(),rotation);
+            int w=link==wifiLink?wifiLink.width():FrameCodec.W;
+            int h=link==wifiLink?wifiLink.height():FrameCodec.H;
+            byte[] rgb=FrameCodec.convert(plane(ps[0]),plane(ps[1]),plane(ps[2]),rect.left,rect.top,rect.width(),rect.height(),rotation,w,h);
             posted=usbHandler.post(()->{
                 try{
                     if(token!=generation||!streaming||!foreground)return;
                     link.send(rgb);show(rgb);
                     int f=++frames;long elapsed=Math.max(1,SystemClock.elapsedRealtime()-started);
-                    runOnUiThread(()->counter.setText(String.format(java.util.Locale.US,"%s  /  %d 帧  /  %.1f FPS",link==btLink?("BT "+btLink.width+"×"+btLink.height):"USB 120×160",f,f*1000.0/elapsed)));
+                    runOnUiThread(()->counter.setText(String.format(java.util.Locale.US,"%s  /  %d 帧  /  %.1f FPS",link==wifiLink?("Wi-Fi "+wifiLink.width()+"×"+wifiLink.height()):link==btLink?("BT "+btLink.width+"×"+btLink.height):"USB 120×160",f,f*1000.0/elapsed)));
                 }catch(Exception e){if(token==generation)usbFailure(e);}
                 finally{sending.set(false);}
             });
@@ -299,7 +323,8 @@ public final class MainActivity extends Activity {
     }
     private void show(byte[] data){
         if(link==btLink)data=BtCodec.preview(data,btLink.width,btLink.height);
-        Bitmap b=Bitmap.createBitmap(FrameCodec.toArgb(data),FrameCodec.W,FrameCodec.H,Bitmap.Config.ARGB_8888);
+        int w=data.length==153600?240:FrameCodec.W,h=data.length==153600?320:FrameCodec.H;
+        Bitmap b=Bitmap.createBitmap(FrameCodec.toArgb(data),w,h,Bitmap.Config.ARGB_8888);
         runOnUiThread(()->{if(foreground)preview.setImageBitmap(b);});
     }
     private void closeCamera(){
@@ -321,6 +346,7 @@ public final class MainActivity extends Activity {
         if(closeUsb){
             connected=false;
             if(connecting&&link==btLink)new Thread(btLink::close,"bt-cancel").start();
+            if(link==wifiLink)new Thread(wifiLink::close,"wifi-cancel").start();
         }
         if(cameraHandler!=null)cameraHandler.post(this::closeCamera);
         if(usbHandler!=null)usbHandler.post(()->{link.stop();if(closeUsb)link.close();sending.set(false);});

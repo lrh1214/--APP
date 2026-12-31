@@ -17,19 +17,20 @@ final class FrameCodec {
     }
     static int rgb565(int r,int g,int b){return ((r&248)<<8)|((g&252)<<3)|(b>>3);}
     static void put(byte[] a,int i,int v){a[i]=(byte)v;a[i+1]=(byte)(v>>>8);}
-    static byte[] testPattern(){
+    static byte[] testPattern(){return testPattern(W,H);}
+    static byte[] testPattern(int width,int height){
         int[] colors={0xF800,0x07E0,0x001F,0xFFFF,0x0000,0xFFE0};
-        byte[] a=new byte[BYTES];
-        for(int y=0;y<H;y++)for(int x=0;x<W;x++){
-            int c=colors[x*colors.length/W];
-            if(y<5)c=0xF81F; else if(y>=H-5)c=0x07FF;
-            if(x<3)c=0xFFFF;else if(x>=W-3)c=0;
-            put(a,2*(y*W+x),c);
+        byte[] a=new byte[width*height*2];
+        for(int y=0;y<height;y++)for(int x=0;x<width;x++){
+            int c=colors[x*colors.length/width];
+            if(y<5)c=0xF81F; else if(y>=height-5)c=0x07FF;
+            if(x<3)c=0xFFFF;else if(x>=width-3)c=0;
+            put(a,2*(y*width+x),c);
         }
         return a;
     }
     static int[] toArgb(byte[] a){
-        int[] pixels=new int[W*H];
+        int[] pixels=new int[a.length/2];
         for(int i=0;i<pixels.length;i++){
             int p=(a[2*i]&255)|((a[2*i+1]&255)<<8);
             int r=(p>>11)&31,g=(p>>5)&63,b=p&31;
@@ -46,14 +47,17 @@ final class FrameCodec {
     /* Preserve the complete camera crop rectangle, letterboxing when needed.
        rotation specifies clockwise rotation of sensor pixels into portrait. */
     static byte[] convert(Plane yp,Plane up,Plane vp,int left,int top,int sw,int sh,int rotation){
+        return convert(yp,up,vp,left,top,sw,sh,rotation,W,H);
+    }
+    static byte[] convert(Plane yp,Plane up,Plane vp,int left,int top,int sw,int sh,int rotation,int width,int height){
         if(rotation!=0&&rotation!=90&&rotation!=180&&rotation!=270)rotation=90;
         int rw=(rotation==90||rotation==270)?sh:sw;
         int rh=(rotation==90||rotation==270)?sw:sh;
-        float scale=Math.min(W/(float)rw,H/(float)rh);
-        int dw=Math.max(1,Math.min(W,Math.round(rw*scale)));
-        int dh=Math.max(1,Math.min(H,Math.round(rh*scale)));
-        int ox=(W-dw)/2,oy=(H-dh)/2;
-        byte[] result=new byte[BYTES];
+        float scale=Math.min(width/(float)rw,height/(float)rh);
+        int dw=Math.max(1,Math.min(width,Math.round(rw*scale)));
+        int dh=Math.max(1,Math.min(height,Math.round(rh*scale)));
+        int ox=(width-dw)/2,oy=(height-dh)/2;
+        byte[] result=new byte[width*height*2];
         for(int y=0;y<dh;y++)for(int x=0;x<dw;x++){
             int rx=x*rw/dw,ry=y*rh/dh,sx,sy;
             switch(rotation){
@@ -69,7 +73,7 @@ final class FrameCodec {
             int r=clamp((298*yy+409*v+128)>>8);
             int g=clamp((298*yy-100*u-208*v+128)>>8);
             int b=clamp((298*yy+516*u+128)>>8);
-            put(result,2*((y+oy)*W+x+ox),rgb565(r,g,b));
+            put(result,2*((y+oy)*width+x+ox),rgb565(r,g,b));
         }
         return result;
     }
