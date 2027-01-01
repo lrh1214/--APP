@@ -3,14 +3,29 @@ android {
     namespace 'com.example.stm32camera'
     compileSdk 35
     defaultConfig {
-        applicationId 'com.example.stm32camera.v8'
+        applicationId 'com.example.stm32camera.v9'
         minSdk 23
         targetSdk 34
-        versionCode 3
-        versionName '8.0'
+        versionCode 4
+        versionName '9.0'
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation 'org.opencv:opencv:4.10.0'
+}
+
+// 防止直接编译出没有 AI 权重的 APK。
+tasks.named('preBuild').configure {
+    doFirst {
+        ['face_detection_yunet_2023mar.onnx', 'face_recognition_sface_2021dec.onnx'].each { name ->
+            if (!file("src/main/assets/${name}").isFile()) {
+                throw new GradleException("Missing AI model: run python3 Android/fetch_models.py from repository root")
+            }
+        }
     }
 }

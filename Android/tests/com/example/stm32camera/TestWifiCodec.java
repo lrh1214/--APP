@@ -8,6 +8,8 @@ public class TestWifiCodec {
         check(a.length==153600&&FrameCodec.toArgb(a).length==76800);
         ByteBuffer q=ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN);
         check(q.getInt()==0x314e3857&&q.get()==2&&q.get()==1&&q.getShort()==0&&q.getInt()==153600&&q.getInt()==42);
+        ByteBuffer ai=ByteBuffer.wrap(WifiCodec.header(5,0,4,45)).order(ByteOrder.LITTLE_ENDIAN);
+        check(ai.getInt()==0x314e3857&&ai.get()==5&&ai.get()==0&&ai.getShort()==0&&ai.getInt()==4&&ai.getInt()==45);
         byte[] ack={'W','8','N','A',42,0,0,0,0,0,0,0};
         check(WifiCodec.ack(ack,42)==0&&WifiCodec.ack(ack,43)==-1);
         // Full resolution really samples alternating source columns, not pixel replication.

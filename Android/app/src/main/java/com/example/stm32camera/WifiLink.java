@@ -49,6 +49,7 @@ final class WifiLink implements CameraLink {
         if(status==5||status==1)throw new IOException("SPI 校验或应答失败，请检查接线");
         throw new IOException("Wi-Fi 协议错误："+status);
     }
+    void sendAI(byte[] status) throws IOException {if(status.length!=4)throw new IOException("AI status size");request(5,0,status);}
     public void start() throws IOException {request(1,0,new byte[0]);}
     public void send(byte[] rgb) throws IOException {
         int mode=rgb.length==153600?1:0;

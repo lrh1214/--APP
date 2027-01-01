@@ -38,7 +38,21 @@ public final class MainActivity extends Activity {
     private volatile int generation;
     private final AtomicBoolean sending=new AtomicBoolean();
     private volatile long lastSend;
-    private int frames;private long started;
+    // 三个独立工作通道：camera 采集+预览；usb 负责USB/BT/Wi-Fi；ai 负责模型。
+    private HandlerThread aiThread;
+    private Handler aiHandler;
+    private FaceEngine faceEngine; // 仅 AI 线程访问
+    private final AtomicBoolean aiBusy=new AtomicBoolean(),previewPending=new AtomicBoolean();
+    private volatile boolean aiMode,localOnly,front,sessionAI,sessionNetwork;
+    private volatile boolean enrollPending, aiFailed;
+    private volatile FaceEngine.Result result;
+    private volatile long resultAt;
+    private long lastPreview,lastAI;
+    private TextView aiInfo;
+    private Button modeButton,localButton,frontButton,enrollButton,clearButton;
+    private View faceOverlay;
+    private volatile int frames;private volatile long started;
+    private int previewFrames;private long lastStats;
     private CameraDevice camera;
     private CameraCaptureSession capture;
     private ImageReader reader;
@@ -63,6 +77,7 @@ public final class MainActivity extends Activity {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         usbManager=(UsbManager)getSystemService(USB_SERVICE);
         cameraThread=new HandlerThread("camera");cameraThread.start();cameraHandler=new Handler(cameraThread.getLooper());
+        aiThread=new HandlerThread("face-ai");aiThread.start();aiHandler=new Handler(aiThread.getLooper());
         usbThread=new HandlerThread("usb");usbThread.start();usbHandler=new Handler(usbThread.getLooper());
         IntentFilter f=new IntentFilter(USB_PERMISSION);f.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
         if(Build.VERSION.SDK_INT>=33)registerReceiver(receiver,f,Context.RECEIVER_NOT_EXPORTED);
@@ -79,7 +94,7 @@ public final class MainActivity extends Activity {
     private void buildUi(){
         LinearLayout root=new LinearLayout(this);root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(18),dp(16),dp(18),dp(12));root.setBackgroundColor(0xFFF0F4F5);
-        TextView title=text("STM32 Camera V8",23,0xFF132E3A);title.setTypeface(null,Typeface.BOLD);
+        TextView title=text("STM32 Camera V9",23,0xFF132E3A);title.setTypeface(null,Typeface.BOLD);
         root.addView(title);
         status=text("请选择 USB、蓝牙或 Wi-Fi（先连接 STM32_CAMERA 热点）",14,0xFF335563);status.setPadding(0,dp(10),0,dp(6));root.addView(status);
         counter=text("Wi-Fi 120×160 / 240×320",13,0xFF335563);root.addView(counter);
@@ -87,7 +102,47 @@ public final class MainActivity extends Activity {
         preview.setScaleType(ImageView.ScaleType.FIT_CENTER);
         preview.setImageBitmap(Bitmap.createBitmap(FrameCodec.W,FrameCodec.H,Bitmap.Config.ARGB_8888));
         LinearLayout.LayoutParams pp=new LinearLayout.LayoutParams(-1,0,1);pp.topMargin=dp(12);pp.bottomMargin=dp(12);
-        root.addView(preview,pp);
+        FrameLayout holder=new FrameLayout(this);
+        holder.addView(preview,new FrameLayout.LayoutParams(-1,-1));
+        faceOverlay=new View(this){
+            private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
+            @Override protected void onDraw(Canvas c){
+                FaceEngine.Result r=result;
+                if(!streaming||!sessionAI||r==null||r.box==null||SystemClock.elapsedRealtime()-resultAt>2000)return;
+                float w=Math.min(getWidth(),getHeight()*0.75f),h=w/0.75f;
+                float x=(getWidth()-w)/2,y=(getHeight()-h)/2;
+                paint.setColor(r.state==FaceEngine.MATCH?0xFF49D69B:0xFFFFC857);
+                paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth(dp(2));
+                c.drawRect(x+r.box.left*w,y+r.box.top*h,x+r.box.right*w,y+r.box.bottom*h,paint);
+            }
+        };
+        holder.addView(faceOverlay,new FrameLayout.LayoutParams(-1,-1));
+        root.addView(holder,pp);
+        aiInfo=text("AI 仅供演示；无活体检测",13,0xFF335563);root.addView(aiInfo);
+        LinearLayout aiRow=new LinearLayout(this);
+        modeButton=button("模式：图传",()->{aiMode=!aiMode;if(aiMode&&link!=wifiLink)localOnly=true;updateButtons();});
+        localButton=button("本机/联机",()->{localOnly=!localOnly;updateButtons();});
+        frontButton=button("摄像头：后",()->{front=!front;updateButtons();});
+        aiRow.addView(modeButton,new LinearLayout.LayoutParams(0,-2,1));
+        aiRow.addView(localButton,new LinearLayout.LayoutParams(0,-2,1));
+        aiRow.addView(frontButton,new LinearLayout.LayoutParams(0,-2,1));root.addView(aiRow);
+        LinearLayout enrollRow=new LinearLayout(this);
+        enrollButton=button("录入本人",()->new AlertDialog.Builder(this).setTitle("录入人脸模板")
+            .setMessage("仅录入本人或明确同意的人。特征在本机加密保存，不保存照片。保持正脸、单人并靠近摄像头，然后确认。")
+            .setPositiveButton("同意并录入",(d,i)->{if(streaming&&sessionAI){enrollPending=true;aiInfo.setText("等待下一次识别采样…");}})
+            .setNegativeButton("取消",null).show());
+        clearButton=button("清空模板",()->new AlertDialog.Builder(this).setTitle("删除所有录入模板？")
+            .setPositiveButton("删除",(d,i)->{result=null;resultAt=0;enrollPending=false;aiHandler.post(()->{
+                try{
+                    if(faceEngine!=null)faceEngine.clear();
+                    else {
+                        if(!getSharedPreferences("face_demo",0).edit().clear().commit())throw new Exception("删除失败");
+                        java.security.KeyStore ks=java.security.KeyStore.getInstance("AndroidKeyStore");ks.load(null);ks.deleteEntry(FaceEngine.KEY);
+                    }
+                    runOnUiThread(()->aiInfo.setText("模板已清空"));
+                }catch(Exception e){runOnUiThread(()->aiInfo.setText("清空失败："+e.getMessage()));}
+            });}).setNegativeButton("取消",null).show());
+        enrollRow.addView(enrollButton,new LinearLayout.LayoutParams(0,-2,1));enrollRow.addView(clearButton,new LinearLayout.LayoutParams(0,-2,1));root.addView(enrollRow);
         LinearLayout row=new LinearLayout(this);row.setOrientation(LinearLayout.HORIZONTAL);
         connectButton=button("连接 USB",this::findUsb);
         btButton=button("连接蓝牙",this::findBluetooth);
@@ -120,14 +175,21 @@ public final class MainActivity extends Activity {
         qualityButton.setText(link==wifiLink?("Wi-Fi "+wifiLink.width()+"×"+wifiLink.height()):link==btLink?("蓝牙 "+btLink.width+"×"+btLink.height):"USB 120×160");
         
         testButton.setEnabled(connected&&!streaming&&!connecting);
-        startButton.setEnabled(connected&&!streaming&&!connecting);
-        stopButton.setEnabled(connected&&!connecting);
+        modeButton.setEnabled(!streaming&&!connecting);
+        modeButton.setText(aiMode?"模式：人脸":"模式：图传");
+        localButton.setEnabled(!streaming&&!connecting);
+        localButton.setText(localOnly?"仅本机":"联机");
+        frontButton.setEnabled(!streaming&&!connecting);frontButton.setText(front?"摄像头：前":"摄像头：后");
+        enrollButton.setEnabled(streaming&&sessionAI&&!aiFailed);
+        clearButton.setEnabled(!streaming&&!connecting);
+        startButton.setEnabled(!streaming&&!connecting&&(localOnly||connected)&&(!aiMode||localOnly||link==wifiLink));
+        stopButton.setEnabled((streaming||connected)&&!connecting);
     }
     @Override protected void onStart(){super.onStart();foreground=true;}
     @Override protected void onStop(){foreground=false;stopAll(true);super.onStop();}
     @Override protected void onDestroy(){
         unregisterReceiver(receiver);
-        cameraThread.quitSafely();usbThread.quitSafely();super.onDestroy();
+        cameraThread.quitSafely();usbThread.quitSafely();aiThread.quitSafely();super.onDestroy();
     }
     private void findUsb(){
         UsbDevice found=null;
@@ -204,7 +266,7 @@ public final class MainActivity extends Activity {
     private void testPattern(){
         if(!connected)return;
         final int token=++generation;
-        streaming=true;updateButtons();
+        sessionAI=false;result=null;streaming=true;updateButtons();
         usbHandler.post(()->{
             if(token!=generation||!foreground)return;
             try{
@@ -215,7 +277,8 @@ public final class MainActivity extends Activity {
         });
     }
     private void requestCamera(){
-        if(!connected){say("先连接 USB、蓝牙或 Wi-Fi");return;}
+        if(!localOnly&&!connected){say("先连接设备或选择仅本机");return;}
+        if(aiMode&&!localOnly&&link!=wifiLink){say("联机 AI 需要 V9 Wi-Fi 固件");return;}
         if(checkSelfPermission(Manifest.permission.CAMERA)!=PackageManager.PERMISSION_GRANTED){
             requestPermissions(new String[]{Manifest.permission.CAMERA},CAMERA_PERMISSION);
         }else beginCamera();
@@ -227,15 +290,19 @@ public final class MainActivity extends Activity {
         else if(r==BT_PERMISSION){if(g.length>0&&g[0]==PackageManager.PERMISSION_GRANTED) findBluetooth();else say("需要附近设备权限");}
     }
     private void beginCamera(){
-        if(!connected||!foreground)return;
+        if(!foreground||(!localOnly&&!connected))return;
         final int token=++generation;
-        streaming=true;updateButtons();frames=0;lastSend=0;started=SystemClock.elapsedRealtime();
+        sessionAI=aiMode;sessionNetwork=!localOnly;
+        result=null;resultAt=0;enrollPending=false;aiFailed=false;
+        streaming=true;updateButtons();frames=0;previewFrames=0;lastStats=0;lastSend=0;lastPreview=0;lastAI=0;started=SystemClock.elapsedRealtime();
+        aiHandler.post(()->{if(faceEngine!=null)faceEngine.reset();});
         say("正在启动摄像头…");
-        usbHandler.post(()->{
+        // 预览立即启动，不需要等网络握手。网络任务必须排在后续发包之前。
+        if(sessionNetwork)usbHandler.post(()->{
             if(generation!=token||!foreground)return;
-            try{link.start();cameraHandler.post(()->openCamera(token));}
-            catch(Exception e){if(token==generation)usbFailure(e);}
+            try{link.start();}catch(Exception e){if(token==generation)usbFailure(e);}
         });
+        cameraHandler.post(()->openCamera(token));
     }
     private static Size selectSize(Size[] sizes){
         Size best=null;double bestScore=Double.MAX_VALUE;
@@ -259,9 +326,9 @@ public final class MainActivity extends Activity {
             for(String id:m.getCameraIdList()){
                 CameraCharacteristics x=m.getCameraCharacteristics(id);
                 Integer facing=x.get(CameraCharacteristics.LENS_FACING);
-                if(facing!=null&&facing==CameraCharacteristics.LENS_FACING_BACK){picked=id;ch=x;break;}
+                if(facing!=null&&facing==(front?CameraCharacteristics.LENS_FACING_FRONT:CameraCharacteristics.LENS_FACING_BACK)){picked=id;ch=x;break;}
             }
-            if(ch==null)throw new IllegalStateException("找不到后置摄像头");
+            if(ch==null)throw new IllegalStateException("找不到所选摄像头");
             StreamConfigurationMap map=ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
             Size size=map==null?null:selectSize(map.getOutputSizes(ImageFormat.YUV_420_888));
             if(size==null)throw new IllegalStateException("没有 YUV_420_888 输出");
@@ -281,7 +348,7 @@ public final class MainActivity extends Activity {
                             public void onConfigured(CameraCaptureSession s){
                                 if(token!=generation||!streaming){s.close();return;}
                                 capture=s;
-                                try{s.setRepeatingRequest(b.build(),null,cameraHandler);say("实时传输中（自动丢弃积压帧）");}
+                                try{s.setRepeatingRequest(b.build(),null,cameraHandler);say(sessionAI?"本机人脸识别演示（非门锁鉴权）":sessionNetwork?"预览与图传独立运行":"本机预览中");}
                                 catch(Exception e){cameraFailure(e,token);}
                             }
                             public void onConfigureFailed(CameraCaptureSession s){s.close();cameraFailure(new Exception("摄像头会话配置失败"),token);}
@@ -300,18 +367,63 @@ public final class MainActivity extends Activity {
             image=r.acquireLatestImage();
             if(image==null||token!=generation||!streaming||!foreground)return;
             long now=SystemClock.elapsedRealtime();
-            if(now-lastSend<(link==wifiLink?67:200)||!sending.compareAndSet(false,true))return;
-            acquired=true;lastSend=now;
             Image.Plane[] ps=image.getPlanes();Rect rect=image.getCropRect();
-            int w=link==wifiLink?wifiLink.width():FrameCodec.W;
-            int h=link==wifiLink?wifiLink.height():FrameCodec.H;
-            byte[] rgb=FrameCodec.convert(plane(ps[0]),plane(ps[1]),plane(ps[2]),rect.left,rect.top,rect.width(),rect.height(),rotation,w,h);
+            FrameCodec.Plane y=plane(ps[0]),u=plane(ps[1]),v=plane(ps[2]);
+            // 预览不再受 sending 控制：即便 Wi-Fi/蓝牙 等待应答，也能显示最新图像。
+            if(now-lastPreview>=66&&previewPending.compareAndSet(false,true)){
+                lastPreview=now;
+                try{
+                    byte[] rgb=FrameCodec.convert(y,u,v,rect.left,rect.top,rect.width(),rect.height(),rotation,360,480);
+                    Bitmap b=Bitmap.createBitmap(FrameCodec.toArgb(rgb),360,480,Bitmap.Config.ARGB_8888);
+                    if(sessionAI&&!aiFailed&&now-lastAI>=500&&aiBusy.compareAndSet(false,true)){
+                        lastAI=now;
+                        final boolean enroll=enrollPending;enrollPending=false;
+                        if(!aiHandler.post(()->{
+                            try{
+                                if(token!=generation||!streaming)return;
+                                if(faceEngine==null)faceEngine=new FaceEngine(this);
+                                FaceEngine.Result found=faceEngine.analyze(b,enroll);
+                                if(token==generation&&streaming){
+                                    result=found;resultAt=SystemClock.elapsedRealtime();
+                                    runOnUiThread(()->{if(token==generation){aiInfo.setText(found.message);faceOverlay.invalidate();}});
+                                }
+                            }catch(Exception|LinkageError e){
+                                if(token==generation){result=null;resultAt=0;aiFailed=true;
+                                    runOnUiThread(()->{if(token==generation){aiInfo.setText("AI 初始化/推理失败："+e.getMessage()+"，请停止并重试");updateButtons();}});}
+                            }finally{aiBusy.set(false);}
+                        }))aiBusy.set(false);
+                    }
+                    runOnUiThread(()->{
+                        try{if(token==generation&&foreground){
+                            preview.setImageBitmap(b);faceOverlay.invalidate();previewFrames++;
+                            long t=SystemClock.elapsedRealtime();
+                            if(t-lastStats>=1000){
+                                lastStats=t;double seconds=Math.max(0.001,(t-started)/1000.0);
+                                String sent=sessionNetwork?String.format(java.util.Locale.US," | %s %.1f/s",sessionAI?"状态应答":"图传应答",frames/seconds):" | 仅本机";
+                                counter.setText(String.format(java.util.Locale.US,"预览 %.1f FPS",previewFrames/seconds)+sent);
+                            }
+                        }}
+                        finally{previewPending.set(false);}
+                    });
+                }catch(Exception e){previewPending.set(false);throw e;}
+            }
+            if(!sessionNetwork)return;
+            // AI 模式仅发送状态（每约1秒），不发送全图。旧结果超过两秒视为无结果。
+            if(now-lastSend<(sessionAI?1000:link==wifiLink?67:200)||!sending.compareAndSet(false,true))return;
+            acquired=true;lastSend=now;
+            final boolean ai=sessionAI;
+            final FaceEngine.Result found=result;
+            final byte[] payload;
+            if(ai)payload=found!=null&&now-resultAt<=2000?found.packet():new byte[4];
+            else{
+                int w=link==wifiLink?wifiLink.width():FrameCodec.W,h=link==wifiLink?wifiLink.height():FrameCodec.H;
+                payload=FrameCodec.convert(y,u,v,rect.left,rect.top,rect.width(),rect.height(),rotation,w,h);
+            }
             posted=usbHandler.post(()->{
                 try{
                     if(token!=generation||!streaming||!foreground)return;
-                    link.send(rgb);show(rgb);
-                    int f=++frames;long elapsed=Math.max(1,SystemClock.elapsedRealtime()-started);
-                    runOnUiThread(()->counter.setText(String.format(java.util.Locale.US,"%s  /  %d 帧  /  %.1f FPS",link==wifiLink?("Wi-Fi "+wifiLink.width()+"×"+wifiLink.height()):link==btLink?("BT "+btLink.width+"×"+btLink.height):"USB 120×160",f,f*1000.0/elapsed)));
+                    if(ai)wifiLink.sendAI(payload);else link.send(payload);
+                    if(token==generation)frames++;
                 }catch(Exception e){if(token==generation)usbFailure(e);}
                 finally{sending.set(false);}
             });
@@ -337,12 +449,12 @@ public final class MainActivity extends Activity {
         runOnUiThread(()->{if(token==generation){stopAll(false);say("摄像头错误："+e.getMessage());}});
     }
     private void usbFailure(Exception e){
-        generation++;streaming=false;connected=false;sending.set(false);
+        generation++;streaming=false;connected=false;sending.set(false);result=null;enrollPending=false;
         link.stop();link.close();cameraHandler.post(this::closeCamera);
         say("传输失败："+e.getMessage()+"，请重新连接");
     }
     private void stopAll(boolean closeUsb){
-        generation++;streaming=false;
+        generation++;streaming=false;result=null;enrollPending=false;
         if(closeUsb){
             connected=false;
             if(connecting&&link==btLink)new Thread(btLink::close,"bt-cancel").start();
